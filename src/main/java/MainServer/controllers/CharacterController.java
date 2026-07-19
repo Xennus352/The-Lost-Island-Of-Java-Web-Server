@@ -22,15 +22,18 @@ public class CharacterController {
 
     public static void getCharacterById(Context ctx) {
         String id = ctx.pathParam("id");
-        CharacterClass character = CHARACTERS.stream()
-            .filter(c -> c.getId().equals(id))
-            .findFirst()
-            .orElse(null);
-
+        CharacterClass character = findById(id);
         if (character == null) {
             ctx.status(404).json(java.util.Map.of("error", "CHARACTER_NOT_FOUND", "message", "Character with id " + id + " not found", "status", 404));
             return;
         }
         ctx.json(character);
+    }
+
+    public static CharacterClass findById(String id) {
+        return CHARACTERS.stream()
+            .filter(c -> c.getId().equals(id))
+            .findFirst()
+            .orElse(null);
     }
 }

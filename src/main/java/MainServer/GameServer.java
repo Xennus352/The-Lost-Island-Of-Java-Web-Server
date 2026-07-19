@@ -1,11 +1,13 @@
 package MainServer;
 
 import MainServer.controllers.CharacterController;
-import MainServer.models.Player;
+import MainServer.models.CharacterClass;
 import MainServer.models.PlayerSession;
-import MainServer.models.Position;
+import MainServer.models.PlayerState;
 import MainServer.services.BroadcastService;
+import MainServer.services.CombatManager;
 import MainServer.services.PlayerManager;
+import MainServer.services.StateSynchronizer;
 import MainServer.services.WorldState;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.javalin.Javalin;
@@ -14,16 +16,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 public class GameServer {
 
     private static final WorldState worldState = new WorldState();
     private static final PlayerManager playerManager = new PlayerManager(worldState);
     private static final BroadcastService broadcast = new BroadcastService(worldState);
+    private static final CombatManager combatManager = new CombatManager(worldState);
+    private static final StateSynchronizer stateSync = new StateSynchronizer(broadcast, worldState);
     private static final ObjectMapper mapper = new ObjectMapper();
-
-    private static final ConcurrentHashMap<String, Player> playerMap = new ConcurrentHashMap<>();
 
     public static void main(String[] args) {
         var app = Javalin.create(config -> {
@@ -124,26 +125,14 @@ public class GameServer {
 
                 System.out.println("[CONNECT] " + playerId + " | Online: " + worldState.getOnlineCount());
 
-                // Send CONNECTED with assigned playerId
                 broadcast.send(ctx, Map.of(
                     "type", "CONNECTED",
                     "data", Map.of("playerId", playerId, "message", "Connected to server.")
                 ));
 
-                // Send SERVER_STATE with existing players
-                List<Map<String, Object>> playerList = new java.util.ArrayList<>();
-                for (Player p : playerMap.values()) {
-                    Map<String, Object> entry = new HashMap<>();
-                    entry.put("id", p.getId());
-                    entry.put("x", p.getPosition() != null ? p.getPosition().getX() : 0);
-                    entry.put("y", p.getPosition() != null ? p.getPosition().getY() : 0);
-                    playerList.add(entry);
-                }
-                broadcast.send(ctx, Map.of(
-                    "type", "SERVER_STATE",
-                    "players", playerList
-                ));
-                System.out.println("[SERVER_STATE] Sent " + playerList.size() + " existing players to " + playerId);
+                List<Map<String, Object>> playerMaps = worldState.getFullPlayerStateMaps();
+                stateSync.sendServerState(ctx, playerMaps);
+                System.out.println("[SERVER_STATE] Sent " + playerMaps.size() + " existing players to " + playerId);
             });
 
             ws.onMessage(ctx -> {
@@ -165,47 +154,55 @@ public class GameServer {
                         case "PLAYER_JOINED" -> {
                             System.out.println("[PLAYER_JOIN_RECEIVED] from " + playerIdStr);
 
-                            var playerNode = root.get("player");
-                            String clientId = playerNode.get("id").asText();
-                            double x = playerNode.get("x").asDouble();
-                            double y = playerNode.get("y").asDouble();
+                            String characterId;
+                            String characterName;
+                            double x = 464;
+                            double y = 982;
 
-                            Player player = new Player();
-                            player.setId(clientId);
-                            player.setPosition(new Position(x, y, "village"));
-
-                            playerMap.put(clientId, player);
-                            System.out.println("[PLAYER_ADDED] " + clientId + " at (" + x + ", " + y + ")");
-                            System.out.println("[CURRENT_PLAYERS_COUNT] " + playerMap.size());
-
-                            // Send SERVER_STATE to the joiner with all connected players
-                            List<Map<String, Object>> playerList = new java.util.ArrayList<>();
-                            for (Player p : playerMap.values()) {
-                                Map<String, Object> entry = new HashMap<>();
-                                entry.put("id", p.getId());
-                                entry.put("x", p.getPosition() != null ? p.getPosition().getX() : 0);
-                                entry.put("y", p.getPosition() != null ? p.getPosition().getY() : 0);
-                                playerList.add(entry);
+                            if (data != null) {
+                                characterId = data.has("characterId") ? data.get("characterId").asText() : "fighter";
+                                characterName = data.has("characterName") ? data.get("characterName").asText() : characterId;
+                                if (data.has("x")) x = data.get("x").asDouble();
+                                if (data.has("y")) y = data.get("y").asDouble();
+                            } else if (root.has("player")) {
+                                var playerNode = root.get("player");
+                                characterId = playerNode.has("characterId") ? playerNode.get("characterId").asText() : "fighter";
+                                characterName = playerNode.has("characterName") ? playerNode.get("characterName").asText() : characterId;
+                                if (playerNode.has("x")) x = playerNode.get("x").asDouble();
+                                if (playerNode.has("y")) y = playerNode.get("y").asDouble();
+                            } else {
+                                System.err.println("[PLAYER_JOINED] No data or player field from " + playerIdStr);
+                                return;
                             }
-                            broadcast.send(ctx, Map.of(
-                                "type", "SERVER_STATE",
-                                "players", playerList
-                            ));
-                            System.out.println("[BROADCASTING_STATE] SERVER_STATE to " + playerIdStr + " with " + playerList.size() + " players");
 
-                            // Broadcast PLAYER_JOINED to every other connected player
-                            broadcast.broadcast(Map.of(
-                                "type", "PLAYER_JOINED",
-                                "player", Map.of(
-                                    "id", clientId,
-                                    "x", x,
-                                    "y", y
-                                )
-                            ), playerIdStr);
-                            System.out.println("[BROADCASTING_STATE] PLAYER_JOINED for " + clientId);
+                            CharacterClass charClass = CharacterController.findById(characterId);
+                            int maxHp = (charClass != null) ? charClass.getHp() : 100;
+                            int baseAttack = (charClass != null) ? charClass.getAttack() : 10;
+                            int baseDefense = (charClass != null) && charClass.getDefense() != null ? charClass.getDefense() : 5;
+
+                            playerManager.joinPlayer(playerIdStr, characterId, characterName, x, y);
+                            System.out.println("[JOIN] playerId=" + playerIdStr + " characterId=" + characterId);
+
+                            PlayerState state = new PlayerState(
+                                playerIdStr, characterName, characterId,
+                                "idle", "south",
+                                x, y, maxHp, maxHp,
+                                "idle", false, false,
+                                baseAttack, baseDefense, 1
+                            );
+                            worldState.addPlayerState(state);
+                            System.out.println("[CURRENT_PLAYERS_COUNT] " + worldState.getOnlineCount());
+
+                            List<Map<String, Object>> playerMaps = worldState.getFullPlayerStateMaps();
+                            stateSync.sendServerState(ctx, playerMaps);
+                            System.out.println("[BROADCASTING_STATE] SERVER_STATE to " + playerIdStr + " with " + playerMaps.size() + " players");
+
+                            stateSync.broadcastPlayerJoined(state, playerIdStr);
+                            System.out.println("[BROADCASTING_STATE] PLAYER_JOINED for " + playerIdStr);
                         }
 
                         case "PLAYER_MOVE" -> {
+                            if (data == null) return;
                             double x = data.get("x").asDouble();
                             double y = data.get("y").asDouble();
                             String direction = data.get("direction").asText("south");
@@ -213,42 +210,97 @@ public class GameServer {
 
                             playerManager.updatePosition(playerIdStr, x, y, direction, running);
 
+                            PlayerState state = worldState.getPlayerState(playerIdStr);
+                            if (state != null) {
+                                state.setX(x);
+                                state.setY(y);
+                                state.setFacingDirection(direction);
+                                state.setMoving(running);
+                                state.setCurrentAnimation(running ? "running" : "idle");
+                            }
+
                             System.out.println("[MOVE] " + playerIdStr + " -> ("
                                 + String.format("%.1f", x) + ", " + String.format("%.1f", y) + ") " + direction);
 
-                            broadcast.broadcast(Map.of(
-                                "type", "PLAYER_MOVED",
-                                "data", Map.of(
-                                    "playerId", playerIdStr,
-                                    "x", x,
-                                    "y", y,
-                                    "direction", direction,
-                                    "running", running,
-                                    "timestamp", System.currentTimeMillis()
-                                )
-                            ), playerIdStr);
+                            long now = System.currentTimeMillis();
+                            stateSync.broadcastPlayerMoved(
+                                state != null ? state : new PlayerState(playerIdStr, "", "", "", direction, x, y, 0, 0, "", running, false, 0, 0, 0),
+                                now
+                            );
                         }
 
                         case "PLAYER_ATTACK" -> {
-                            double x = data.get("x").asDouble();
-                            double y = data.get("y").asDouble();
-                            String direction = data.get("direction").asText("south");
+                            if (data == null) return;
 
-                            System.out.println("[ATTACK] " + playerIdStr);
+                            String targetId = data.has("targetId") ? data.get("targetId").asText() : null;
+                            if (targetId == null) {
+                                targetId = combatManager.findNearestTarget(playerIdStr);
+                            }
+                            String attackType = data.has("attackType") ? data.get("attackType").asText("melee") : "melee";
 
-                            broadcast.broadcast(Map.of(
-                                "type", "PLAYER_ATTACK",
-                                "data", Map.of(
-                                    "playerId", playerIdStr,
-                                    "x", x,
-                                    "y", y,
-                                    "direction", direction,
-                                    "timestamp", System.currentTimeMillis()
-                                )
-                            ), playerIdStr);
+                            if (targetId != null && worldState.hasPlayerState(targetId)) {
+                                CombatManager.AttackResult result = combatManager.processAttack(playerIdStr, targetId, attackType);
+                                if (result != null) {
+                                    long now = System.currentTimeMillis();
+                                    stateSync.broadcastPlayerAttack(result, now);
+                                    PlayerState target = worldState.getPlayerState(targetId);
+                                    if (target != null) {
+                                        stateSync.broadcastPlayerHpChanged(target);
+                                        if (result.isTargetDied()) {
+                                            stateSync.broadcastPlayerDied(targetId);
+                                        }
+                                    }
+                                }
+                            } else {
+                                double x = data.has("x") ? data.get("x").asDouble() : 0;
+                                double y = data.has("y") ? data.get("y").asDouble() : 0;
+                                String direction = data.has("direction") ? data.get("direction").asText("south") : "south";
+                                broadcast.broadcast(Map.of(
+                                    "type", "PLAYER_ATTACK",
+                                    "data", Map.of(
+                                        "playerId", playerIdStr,
+                                        "x", x,
+                                        "y", y,
+                                        "direction", direction,
+                                        "timestamp", System.currentTimeMillis()
+                                    )
+                                ), playerIdStr);
+                            }
+                        }
+
+                        case "ATTACK_REQUEST" -> {
+                            if (data == null) return;
+                            String targetId = data.get("targetId").asText();
+                            String attackType = data.get("attackType").asText("melee");
+                            System.out.println("[ATTACK_REQUEST] attacker=" + playerIdStr
+                                + " target=" + targetId + " type=" + attackType);
+
+                            CombatManager.AttackResult result = combatManager.processAttack(playerIdStr, targetId, attackType);
+                            if (result != null) {
+                                long now = System.currentTimeMillis();
+                                stateSync.broadcastPlayerAttack(result, now);
+                                PlayerState target = worldState.getPlayerState(targetId);
+                                if (target != null) {
+                                    stateSync.broadcastPlayerHpChanged(target);
+                                    if (result.isTargetDied()) {
+                                        stateSync.broadcastPlayerDied(targetId);
+                                    }
+                                }
+                            }
+                        }
+
+                        case "RESPAWN_REQUEST" -> {
+                            System.out.println("[RESPAWN_REQUEST] player=" + playerIdStr);
+                            combatManager.respawnPlayer(playerIdStr);
+                            PlayerState state = worldState.getPlayerState(playerIdStr);
+                            if (state != null) {
+                                stateSync.broadcastPlayerRespawn(state);
+                                stateSync.broadcastPlayerHpChanged(state);
+                            }
                         }
 
                         case "PLAYER_CHAT" -> {
+                            if (data == null) return;
                             String message = data.get("message").asText();
                             PlayerSession session = worldState.getPlayer(playerIdStr);
                             String charName = (session != null) ? session.getCharacterName() : "Unknown";
@@ -277,16 +329,12 @@ public class GameServer {
             ws.onClose(ctx -> {
                 String playerId = ctx.attribute("playerId");
                 if (playerId != null) {
+                    worldState.removePlayerState(playerId);
+                    stateSync.broadcastPlayerLeft(playerId);
+                }
+                if (playerId != null) {
                     worldState.removePlayer(playerId);
                     System.out.println("[DISCONNECT] " + playerId + " | Online: " + worldState.getOnlineCount());
-                    broadcast.broadcastToAll(Map.of(
-                        "type", "PLAYER_LEFT",
-                        "data", Map.of("playerId", playerId)
-                    ));
-                }
-                if (playerId != null && playerMap.containsKey(playerId)) {
-                    playerMap.remove(playerId);
-                    System.out.println("[PLAYER_REMOVED] " + playerId);
                 }
             });
         });

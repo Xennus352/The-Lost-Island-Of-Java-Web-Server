@@ -1,6 +1,7 @@
 package MainServer.services;
 
 import MainServer.models.PlayerSession;
+import MainServer.models.PlayerState;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -11,12 +12,14 @@ import java.util.concurrent.ConcurrentHashMap;
 public class WorldState {
 
     private final ConcurrentHashMap<String, PlayerSession> players = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PlayerState> playerStates = new ConcurrentHashMap<>();
 
     public PlayerSession addPlayer(String playerId, PlayerSession session) {
         return players.put(playerId, session);
     }
 
     public PlayerSession removePlayer(String playerId) {
+        playerStates.remove(playerId);
         return players.remove(playerId);
     }
 
@@ -54,5 +57,33 @@ public class WorldState {
             }
         }
         return states;
+    }
+
+    public void addPlayerState(PlayerState state) {
+        playerStates.put(state.getPlayerId(), state);
+    }
+
+    public PlayerState getPlayerState(String playerId) {
+        return playerStates.get(playerId);
+    }
+
+    public Collection<PlayerState> getAllPlayerStates() {
+        return playerStates.values();
+    }
+
+    public void removePlayerState(String playerId) {
+        playerStates.remove(playerId);
+    }
+
+    public boolean hasPlayerState(String playerId) {
+        return playerStates.containsKey(playerId);
+    }
+
+    public List<Map<String, Object>> getFullPlayerStateMaps() {
+        List<Map<String, Object>> maps = new ArrayList<>();
+        for (PlayerState ps : playerStates.values()) {
+            maps.add(ps.toFullMap());
+        }
+        return maps;
     }
 }
